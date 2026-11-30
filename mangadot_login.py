@@ -29,7 +29,9 @@ from mangadot_settings import HERE, CACHE, USERNAME
 
 LOG = os.path.join(HERE, "mangadot_login_log.txt")
 STATE = os.path.join(HERE, "mangadot_login_state.json")
-KRATOS = "https://mangadot.net/api/.ory/kratos/public"
+SITE = "https://mangadot.net"
+SESSION_COOKIE = "__Secure-mangadot_session"
+KRATOS = SITE + "/api/.ory/kratos/public"   # old login system; login() below still uses it (see its docstring)
 KEYRING_SERVICE = "mangadot"
 RENEW_DAYS = 2
 FIREFOX = r"C:\Program Files\Mozilla Firefox\firefox.exe"
@@ -56,8 +58,8 @@ def cloudflare_blocked(r):
 
 
 def expires(info):
-    """whoami's expires_at as a UTC timestamp."""
-    t = re.sub(r"\.\d+", "", info["expires_at"]).replace("Z", "+00:00")
+    """whoami's session expiresAt as a UTC timestamp."""
+    t = re.sub(r"\.\d+", "", info["session"]["expiresAt"]).replace("Z", "+00:00")
     return datetime.datetime.fromisoformat(t).timestamp()
 
 
@@ -66,16 +68,21 @@ class CloudflareBlock(RuntimeError):
 
 
 def whoami(cookies, ua):
-    """The live session for these cookies, or None if logged out. Raises CloudflareBlock."""
-    if "ory_kratos_session" not in cookies:
+    """The live session for these cookies, or None if logged out. Raises CloudflareBlock.
+    MangaDot moved from Ory Kratos to Better Auth (seen 2026-11-30): Kratos' /sessions/whoami now answers
+    403 HTML, so the session is read from /api/auth/get-session ({"session": {"expiresAt": ...}, "user": ...})."""
+    if SESSION_COOKIE not in cookies:
         return None
-    r = http(cookies, ua).get(KRATOS + "/sessions/whoami", headers=JSON, timeout=30)
+    r = http(cookies, ua).get(SITE + "/api/auth/get-session", headers=JSON, timeout=30)
     if cloudflare_blocked(r):
         raise CloudflareBlock("Cloudflare check")
     if r.status_code != 200:
         return None
-    j = r.json()
-    return j if j.get("active") else None
+    try:
+        j = r.json()
+    except ValueError:
+        return None
+    return j if j and j.get("session", {}).get("expiresAt") else None
 
 
 def firefox_cookies():
@@ -126,7 +133,9 @@ def password():
 
 
 def login(ua):
-    """Run MangaDot's password login form; returns the new cookies. Raises CloudflareBlock."""
+    """Run MangaDot's password login form; returns the new cookies. Raises CloudflareBlock.
+    This is the old Ory Kratos form. Since MangaDot moved to Better Auth (2026-11-30) it gets an HTML page back,
+    so it fails with a clear message; a Firefox login (about 90 days) is what keeps the uploader working now."""
     ff = firefox_cookies()
     base = {k: v for k, v in ff.items() if k == "cf_clearance"}
     s = http(base, ua)
@@ -135,7 +144,10 @@ def login(ua):
         raise CloudflareBlock("Cloudflare check")
     if r.status_code != 200:
         raise RuntimeError(f"login page: HTTP {r.status_code}")
-    flow = r.json()
+    try:
+        flow = r.json()
+    except ValueError:
+        raise RuntimeError("MangaDot's login form has changed (the automatic login can't use it)") from None
     csrf = next((n["attributes"].get("value") for n in flow["ui"]["nodes"]
                  if n["attributes"].get("name") == "csrf_token"), None)
     body = {"method": "password", "identifier": USERNAME, "password": password(), "csrf_token": csrf}
